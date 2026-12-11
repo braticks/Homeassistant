@@ -197,7 +197,11 @@ class TusciasBakasSensor(CoordinatorEntity[TusciasBakasCoordinator], SensorEntit
     def extra_state_attributes(self) -> dict[str, Any]:
         value = self.entity_description.attrs_fn(self.coordinator.data)
         attrs = {
-            "attribution": ATTRIBUTION,
+            "attribution": (
+                ATTRIBUTION + ", per degalu-kaina.lt"
+                if self.coordinator.data.get("source") == "LEA via degalu-kaina.lt"
+                else ATTRIBUTION
+            ),
             "source": self.coordinator.data.get("source"),
             "fuel_type": FUEL_TYPES.get(
                 self.coordinator.fuel_type,
