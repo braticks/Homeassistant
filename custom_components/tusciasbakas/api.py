@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date, datetime
+import logging
+import math
 import re
+from zoneinfo import ZoneInfo
 from urllib.parse import urljoin
 
 from aiohttp import ClientError, ClientSession
 
 from .const import LEA_SITE_URL
+
+_LOGGER = logging.getLogger(__name__)
+_FALLBACK_URL = "https://degalu-kaina.lt/duomenys/kainos-siandien.json"
+_FALLBACK_SOURCE = "LEA via degalu-kaina.lt"
+_FALLBACK_MAX_AGE_DAYS = 7
 
 
 class LeaApiError(Exception):
@@ -37,6 +46,7 @@ class ApiData:
 
     stations: list[Station]
     data_date: str | None = None
+    source: str = "LEA"
 
 
 FUEL_MAP = {
@@ -170,7 +180,34 @@ class LeaFuelApi:
             raise LeaApiError(str(err)) from err
 
     async def async_get_stations(self) -> ApiData:
+        try:
+            return await self._async_get_primary_stations()
+        except LeaApiError as primary_error:
+            _LOGGER.debug("LEA direct API unavailable: %s", primary_error)
+            try:
+                return await self._async_get_fallback_stations()
+            except LeaApiError as fallback_error:
+                raise LeaApiError(
+                    f"LEA API: {primary_error}; atsarginis šaltinis: {fallback_error}"
+                ) from fallback_error
+
+    async def _async_get_fallback_stations(self) -> ApiData:
+        """Read the publicly documented daily LEA JSON export."""
+        try:
+            async with self._session.get(
+                _FALLBACK_URL, headers=self._headers, timeout=30
+            ) as response:
+                if response.status != 200:
+                    raise LeaApiError(f"HTTP {response.status}")
+                payload = await response.json(content_type=None)
+        except (ClientError, TimeoutError, ValueError) as err:
+            raise LeaApiError(str(err)) from err
+        return _parse_fallback(payload)
+
+    async def _async_get_primary_stations(self) -> ApiData:
         payload = await self._request_latest()
+        if not isinstance(payload, dict):
+            raise LeaApiError("LEA API grąžino netikėtą duomenų formatą")
         rows = payload.get("data", [])
         if not isinstance(rows, list):
             raise LeaApiError("LEA API grąžino netikėtą duomenų formatą")
@@ -251,6 +288,66 @@ class LeaFuelApi:
         last_updated = str(payload.get("last_updated") or "")
         data_date = last_updated[:10] if last_updated else latest_date
         return ApiData(stations=list(grouped.values()), data_date=data_date)
+
+
+def _parse_fallback(payload: object) -> ApiData:
+    """Normalize the documented daily JSON schema without inventing prices."""
+    if not isinstance(payload, dict):
+        raise LeaApiError("Netikėtas JSON formatas")
+    meta = payload.get("meta")
+    rows = payload.get("data")
+    if not isinstance(meta, dict) or not isinstance(rows, list):
+        raise LeaApiError("Trūksta meta arba data")
+    try:
+        data_date = date.fromisoformat(str(meta["date"]))
+    except (KeyError, ValueError, TypeError) as err:
+        raise LeaApiError("Neteisinga duomenų data") from err
+    today = datetime.now(ZoneInfo("Europe/Vilnius")).date()
+    if not 0 <= (today - data_date).days <= _FALLBACK_MAX_AGE_DAYS:
+        raise LeaApiError(f"Pasenusi arba neteisinga duomenų data: {data_date}")
+    stations: list[Station] = []
+    fields = {
+        "benzinas_eur": "petrol_95",
+        "dyzelinas_eur": "diesel",
+        "dujos_eur": "lpg",
+    }
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            latitude = float(row["lat"])
+            longitude = float(row["lng"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(latitude) and math.isfinite(longitude)
+                and 53 <= latitude <= 57 and 20 <= longitude <= 27):
+            continue
+        company = str(row.get("company") or "").strip()
+        address = str(row.get("address") or "").strip()
+        if not company or not address:
+            continue
+        network = _canonical_network(company, "")
+        station = Station(
+            name=network, network=network, company_name=company,
+            address=address, latitude=latitude, longitude=longitude,
+        )
+        for field_name, fuel in fields.items():
+            raw_price = row.get(field_name)
+            if raw_price is None or isinstance(raw_price, bool):
+                continue
+            try:
+                price = float(str(raw_price).replace(",", "."))
+            except (TypeError, ValueError):
+                continue
+            if 0 < price < 10:
+                station.available_fuels.add(fuel)
+                station.prices[fuel] = price
+                station.updated[fuel] = data_date.isoformat()
+        if station.prices:
+            stations.append(station)
+    if not stations:
+        raise LeaApiError("Atsarginis šaltinis negrąžino degalinių su kainomis")
+    return ApiData(stations, data_date.isoformat(), _FALLBACK_SOURCE)
 
 
 def distance_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
