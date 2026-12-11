@@ -227,7 +227,7 @@ class TusciasBakasCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "discount_rules": [rule.source for rule in active],
                     "price_updated": updated,
                     "price_from_cache": price_from_cache,
-                    "source": "LEA",
+                    "source": api_data.source,
                     "logo_url": station.logo_url,
                     "detail_url": LEA_SITE_URL,
                 }
@@ -248,7 +248,7 @@ class TusciasBakasCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         return {
             "data_date": api_data.data_date,
-            "source": "LEA",
+            "source": api_data.source,
             "station_count": len(rows),
             "cheapest": by_price[0] if by_price else None,
             "cheapest_effective": by_effective[0] if by_effective else None,
